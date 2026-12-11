@@ -17,6 +17,45 @@ function scheduledSearchSlot(date) {
   return { day: [year, month, day].join('-'), slot: Math.floor((minuteOfDay - 835) / 2) };
 }
 
+// The streaming REST response wraps batches in a JSON array. Network chunks
+// can split a JSON object (or a UTF-8 character) at any point.
+async function* chatBatches(body) {
+  const decoder = new TextDecoder();
+  let batch = '';
+  let depth = 0;
+  let quoted = false;
+  let escaped = false;
+
+  for await (const chunk of body) {
+    const text = decoder.decode(chunk, { stream: true });
+    for (const char of text) {
+      if (depth === 0) {
+        if (char === '{') {
+          batch = char;
+          depth = 1;
+        } else if (!/[\s,\[\]]/.test(char)) {
+          throw new Error('Unexpected YouTube streaming response.');
+        }
+        continue;
+      }
+      batch += char;
+      if (quoted) {
+        if (escaped) escaped = false;
+        else if (char === '\\') escaped = true;
+        else if (char === '"') quoted = false;
+      } else if (char === '"') {
+        quoted = true;
+      } else if (char === '{') {
+        depth++;
+      } else if (char === '}' && --depth === 0) {
+        yield JSON.parse(batch);
+        batch = '';
+      }
+    }
+  }
+  if (depth !== 0) throw new Error('YouTube chat stream ended mid-response.');
+}
+
 class YouTubeChat extends EventEmitter {
   static fromEnvironment() {
     const { YOUTUBE_CLIENT_ID: clientId, YOUTUBE_CLIENT_SECRET: clientSecret } = process.env;
@@ -50,7 +89,7 @@ class YouTubeChat extends EventEmitter {
     this.token = { value: access_token, expiresAt: Date.now() + (expires_in - 60) * 1000 };
   }
 
-  async api(resource, params, body) {
+  async request(resource, params, body, signal) {
     if (!this.token || this.token.expiresAt <= Date.now()) {
       this.refreshing ??= this.refreshAccessToken().finally(() => { this.refreshing = null; });
       await this.refreshing;
@@ -61,16 +100,21 @@ class YouTubeChat extends EventEmitter {
         method: body ? 'POST' : 'GET',
         headers: { Authorization: `Bearer ${token.value}`, 'Content-Type': 'application/json' },
         body: body ? JSON.stringify(body) : undefined,
-        signal: AbortSignal.timeout(15000),
+        signal,
       },
     );
-    const data = await response.json();
     if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
       if (response.status === 401 && this.token === token) this.token = null;
       const reason = data.error?.errors?.[0]?.reason;
       throw Object.assign(new Error(`YouTube ${resource} failed (${reason || response.status}).`), { reason });
     }
-    return data;
+    return response;
+  }
+
+  async api(resource, params, body) {
+    const response = await this.request(resource, params, body, AbortSignal.timeout(15000));
+    return response.json();
   }
 
   start() {
@@ -95,6 +139,7 @@ class YouTubeChat extends EventEmitter {
     this.stopped = true;
     clearInterval(this.scheduleTimer);
     clearTimeout(this.chatTimer);
+    this.chat?.controller.abort();
     this.chat = null;
   }
 
@@ -125,29 +170,34 @@ class YouTubeChat extends EventEmitter {
 
     const chat = {
       id: video.liveStreamingDetails.activeLiveChatId, videoId: video.id,
-      joinedAt: Date.now(), pageToken: null, seen: new Set(),
+      joinedAt: Date.now(), pageToken: null, seen: new Set(), controller: new AbortController(),
     };
-    const firstPage = await this.readChat(chat);
-    if (firstPage.offlineAt || this.stopped) return { connected: false };
+    const response = await this.openChatStream(chat);
+    if (this.stopped) {
+      chat.controller.abort();
+      return { connected: false };
+    }
     this.chat = chat;
-    console.log(`[YouTube] Connected to broadcast ${chat.videoId}`);
-    this.receiveChat(chat, firstPage);
+    console.log(`[YouTube] Connected to broadcast ${chat.videoId} using streaming chat`);
+    void this.consumeChatStream(chat, response);
     return { connected: true, videoId: video.id };
   }
 
-  readChat(chat) {
+  openChatStream(chat) {
     const params = { part: 'id,snippet,authorDetails', liveChatId: chat.id };
     if (chat.pageToken) params.pageToken = chat.pageToken;
-    return this.api('liveChat/messages', params);
+    const signal = AbortSignal.any([chat.controller.signal, AbortSignal.timeout(35000)]);
+    return this.request('liveChat/messages/stream', params, undefined, signal);
   }
 
   receiveChat(chat, data) {
     if (this.chat !== chat) return;
-    if (data.offlineAt) {
+    if (data.offlineAt || data.items?.some(({ snippet }) => snippet?.type === 'chatEndedEvent')) {
       this.chat = null;
+      chat.controller.abort();
       return;
     }
-    chat.pageToken = data.nextPageToken;
+    if (data.nextPageToken) chat.pageToken = data.nextPageToken;
     for (const { id, snippet, authorDetails } of data.items || []) {
       const text = snippet?.textMessageDetails?.messageText;
       const userId = authorDetails?.channelId;
@@ -162,21 +212,34 @@ class YouTubeChat extends EventEmitter {
         isOwner: userId === this.streamerChannelId,
       });
     }
-    this.chatTimer = setTimeout(() => this.pollChat(chat), Math.max(10000, data.pollingIntervalMillis || 0));
   }
 
-  async pollChat(chat) {
+  async consumeChatStream(chat, response) {
+    let delay = 1000;
     try {
-      this.receiveChat(chat, await this.readChat(chat));
+      response ??= await this.openChatStream(chat);
+      for await (const batch of chatBatches(response.body)) {
+        if (this.chat !== chat) return;
+        if (batch.error) {
+          const reason = batch.error.errors?.[0]?.reason ??
+            batch.error.details?.find((detail) => detail.reason)?.reason;
+          throw Object.assign(new Error(`YouTube chat stream failed (${reason || batch.error.code}).`), { reason });
+        }
+        this.receiveChat(chat, batch);
+      }
     } catch (error) {
       if (this.chat !== chat) return;
       if (['liveChatEnded', 'liveChatDisabled', 'liveChatNotFound'].includes(error.reason)) {
         this.chat = null;
+        chat.controller.abort();
         return;
       }
       console.warn('[YouTube]', error.message);
       if (error.reason === 'pageTokenInvalid') chat.pageToken = null;
-      this.chatTimer = setTimeout(() => this.pollChat(chat), 30000);
+      delay = 30000;
+    }
+    if (this.chat === chat) {
+      this.chatTimer = setTimeout(() => this.consumeChatStream(chat), delay);
     }
   }
 
