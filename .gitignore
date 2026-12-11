@@ -8,3 +8,5 @@ channel_cache.json
 bot_state.json
 browser_state.json
 timed_messages.json
+
+.youtube-token.json

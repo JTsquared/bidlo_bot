@@ -14,6 +14,7 @@ class WebServer {
     this.tokenManager = options.tokenManager || null;
     this.channelId = options.channelId || '';
     this.twitchTokenManager = options.twitchTokenManager || null;
+    this.youtubeChat = options.youtubeChat || null;
     this.pendingOAuth = new Map(); // state → { platform, tokenType, codeVerifier?, createdAt }
   }
 
@@ -130,6 +131,11 @@ class WebServer {
     };
 
     try {
+      if (url.pathname === '/api/youtube/search' && req.method === 'POST') {
+        if (!this.youtubeChat) return sendJSON(503, { error: 'YouTube is not configured.' });
+        return sendJSON(200, await this.youtubeChat.search());
+      }
+
       // Protected by the admin authentication in handleRequest.
       if (url.pathname === '/api/song-requests' && req.method === 'GET') {
         return sendJSON(200, { enabled: this.db.areSongRequestsEnabled() });
@@ -692,6 +698,7 @@ ${error ? '<div class="error">' + error + '</div>' : ''}
     .chat-platform.blaze { background: #6366f1; color: #fff; }
     .chat-platform.arena { background: #f97316; color: #fff; }
     .chat-platform.twitch { background: #9146ff; color: #fff; }
+    .chat-platform.youtube { background: #c00; color: #fff; }
     .chat-user { font-weight: 700; color: #a78bfa; }
     .chat-text { color: #ccc; }
     .chat-host { color: #f59e0b; }
@@ -752,6 +759,13 @@ ${error ? '<div class="error">' + error + '</div>' : ''}
     </div>
   </div>
 
+  ${this.youtubeChat ? `
+  <h2>YouTube Live</h2>
+  <div class="card">
+    <button id="youtubeSearch" onclick="searchYouTube()">Search for YouTube broadcast</button>
+    <p id="youtubeStatus" role="status"></p>
+  </div>` : ''}
+
   <h2>Song Requests</h2>
   <div class="card">
     <p id="songRequestsStatus" role="status" aria-live="polite">Loading request status...</p>
@@ -806,6 +820,22 @@ ${error ? '<div class="error">' + error + '</div>' : ''}
       if (body) opts.body = JSON.stringify(body);
       const res = await fetch(basePath + '/api' + path, opts);
       return res.json();
+    }
+
+    async function searchYouTube() {
+      const button = document.getElementById('youtubeSearch');
+      const status = document.getElementById('youtubeStatus');
+      button.disabled = true;
+      status.textContent = 'Searching for @TheMakeItMetal…';
+      try {
+        const result = await api('/youtube/search', 'POST');
+        if (result.error) throw new Error(result.error);
+        status.textContent = result.connected ? 'Connected to YouTube live chat.' : 'No active public broadcast with live chat found.';
+      } catch (error) {
+        status.textContent = error.message;
+      } finally {
+        button.disabled = false;
+      }
     }
 
     var songRequestsEnabled = true;
@@ -1178,6 +1208,7 @@ ${error ? '<div class="error">' + error + '</div>' : ''}
     .platform-badge.blaze { background: #6366f1; color: #fff; }
     .platform-badge.arena { background: #f97316; color: #fff; }
     .platform-badge.twitch { background: #9146ff; color: #fff; }
+    .platform-badge.youtube { background: #c00; color: #fff; }
     .username { font-weight: 700; color: #a78bfa; font-size: 28px; }
     .username.host { color: #f59e0b; }
     .text { color: #fff; font-size: 28px; }

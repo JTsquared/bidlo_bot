@@ -15,6 +15,7 @@ const BlazeEventSub = require('./BlazeEventSub.js');
 const TwitchTokenManager = require('./TwitchTokenManager.js');
 const TwitchChat = require('./TwitchChat.js');
 const TwitchEventSub = require('./TwitchEventSub.js');
+const { YouTubeChat } = require('./YouTubeChat.js');
 
 // --- Validate env ---
 const streamerUsername = process.env.STREAMER_USERNAME;
@@ -79,8 +80,14 @@ const sendBlaze = (channelId, message) => blazeChatAPI.sendMessage(channelId, me
 // Subscriber service using streamer's token
 const subscriberService = new SubscriberService(tokenManager, blazeClientId, targetChannelId);
 
-// Command handler
-const commandHandler = new CommandHandler(db, rs, null, streamerUsername, subscriberService);
+const youtubeChat = YouTubeChat.fromEnvironment();
+const sendCommandReply = (channelId, message) => {
+  if (channelId === 'arena') return arenaChat.sendMessage(message);
+  if (channelId === 'twitch') return twitchChat.sendMessage(message);
+  if (typeof channelId === 'string' && channelId.startsWith('youtube:')) return youtubeChat.sendMessage(channelId.slice(8), message);
+  return sendBlaze(channelId, message);
+};
+const commandHandler = new CommandHandler(db, rs, sendCommandReply, streamerUsername, subscriberService);
 
 const timedSenders = [
   { send: (msg) => sendBlaze(targetChannelId, msg), name: 'blaze' },
@@ -96,9 +103,17 @@ const webServer = new WebServer(db, timedMessages, rs, chatManager, webPort, {
   tokenManager,
   channelId: targetChannelId,
   twitchTokenManager,
+  youtubeChat,
 });
 
 // --- Chat handlers ---
+
+youtubeChat?.on('chatMessage', (data) => {
+  chatManager.addMessage(data);
+  commandHandler.handle(data.username, `youtube:${data.userId}`, data.text,
+    `youtube:${data.liveChatId}`, { isLive: true, isOwner: data.isOwner })
+    .catch((error) => console.warn('[YouTube command]', error.message));
+});
 
 // Blaze chat (via official API polling)
 blazeChatPoller.on('chatMessage', (data) => {
@@ -113,7 +128,6 @@ blazeChatPoller.on('chatMessage', (data) => {
     emotes: data.emotes || [],
   });
 
-  commandHandler.sendMessage = (chId, msg) => sendBlaze(chId, msg);
   commandHandler.handle(data.username, data.userId || data.userChannelId, data.text, targetChannelId);
 });
 
@@ -123,7 +137,6 @@ if (arenaChat) {
     console.log(`[Arena Chat] ${data.username}: ${data.text}`);
     chatManager.addMessage(data);
 
-    commandHandler.sendMessage = (chId, msg) => arenaChat.sendMessage(msg);
     commandHandler.handle(data.username, data.userId, data.text, 'arena');
   });
 }
@@ -142,7 +155,6 @@ if (twitchChat) {
       emotes: [],
     });
 
-    commandHandler.sendMessage = (chId, msg) => twitchChat.sendMessage(msg);
     commandHandler.handle(data.username, data.userId, data.text, 'twitch');
   });
 
@@ -265,6 +277,7 @@ async function main() {
   await checkStreamLive();
   setInterval(checkStreamLive, 60000); // Check every minute
 
+  youtubeChat?.start();
   webServer.start();
 
   // Start Blaze chat polling
@@ -341,6 +354,7 @@ function shutdown() {
   if (arenaChat) arenaChat.disconnect();
   if (twitchChat) twitchChat.disconnect();
   if (twitchEventSub) twitchEventSub.disconnect();
+  youtubeChat?.stop();
   webServer.stop();
   db.close();
   process.exit(0);

@@ -15,12 +15,13 @@ class CommandHandler {
     return username.toLowerCase() === this.streamerUsername;
   }
 
-  async handle(username, userId, text, channelId) {
+  async handle(username, userId, text, channelId, options = {}) {
     const trimmed = text.trim();
     if (!trimmed.startsWith('!')) return;
 
     // Deduplicate rapid-fire identical commands (within 5 seconds)
-    const cmdKey = `${username}:${trimmed}`;
+    const identity = options.isOwner === undefined ? username : userId;
+    const cmdKey = `${identity}:${trimmed}`;
     const lastTime = this.recentCommands.get(cmdKey);
     const now = Date.now();
     if (lastTime && now - lastTime < 5000) return;
@@ -36,7 +37,7 @@ class CommandHandler {
     switch (command) {
       case '!request':
       case '!sr':
-        return this.handleRequest(username, userId, args, channelId);
+        return this.handleRequest(username, userId, args, channelId, options.isLive);
       case '!pick':
         return this.handlePick(username, userId, args, channelId);
       case '!queue':
@@ -46,17 +47,17 @@ class CommandHandler {
       case '!nowplaying':
         return this.handleNowPlaying(channelId);
       case '!skip':
-        return this.handleSkip(username, channelId);
+        return this.handleSkip(username, channelId, options.isOwner);
       case '!next':
-        return this.handleNext(username, channelId);
+        return this.handleNext(username, channelId, options.isOwner);
       case '!clear':
-        return this.handleClear(username, channelId);
+        return this.handleClear(username, channelId, options.isOwner);
       case '!accuracy':
         return this.handleAccuracy(username, userId, args, channelId);
       case '!reveal':
-        return this.handleReveal(username, args, channelId);
+        return this.handleReveal(username, args, channelId, options.isOwner);
       case '!clearguesses':
-        return this.handleClearGuesses(username, channelId);
+        return this.handleClearGuesses(username, channelId, options.isOwner);
       case '!guesses':
         return this.handleShowGuesses(channelId);
       case '!giveaway':
@@ -64,9 +65,9 @@ class CommandHandler {
     }
   }
 
-  async handleRequest(username, userId, query, channelId) {
+  async handleRequest(username, userId, query, channelId, isLive = this.isStreamLive) {
     if (!this.db.areSongRequestsEnabled()) return this.sendRequestsClosed(username, channelId);
-    if (!this.isStreamLive) {
+    if (!isLive) {
       return this.sendMessage(channelId, `@${username} Song requests are only available when the stream is live!`);
     }
     if (!query) {
@@ -122,21 +123,33 @@ class CommandHandler {
       return this.sendMessage(channelId, `@${username} Added "${display}" to the queue! (Position #${position})`);
     }
 
-    const maxShow = Math.min(results.length, 8);
+    const isYouTube = channelId?.startsWith?.('youtube:');
+    const key = isYouTube ? userId : username.toLowerCase();
+    const maxShow = Math.min(results.length, isYouTube ? 3 : 8);
     const displayResults = results.slice(0, maxShow);
 
-    this.pendingPicks.set(username.toLowerCase(), {
+    this.pendingPicks.set(key, {
       results: displayResults,
       userId,
       timestamp: Date.now(),
     });
 
     setTimeout(() => {
-      const pending = this.pendingPicks.get(username.toLowerCase());
+      const pending = this.pendingPicks.get(key);
       if (pending && Date.now() - pending.timestamp >= this.pickTimeout) {
-        this.pendingPicks.delete(username.toLowerCase());
+        this.pendingPicks.delete(key);
       }
     }, this.pickTimeout + 1000);
+
+    if (isYouTube) {
+      const shortName = [...username].slice(0, 24).join('');
+      const choices = displayResults.map((song, index) => {
+        const name = [...`${song.artist} - ${song.title}`];
+        const label = name.length > 40 ? name.slice(0, 39).join('') + '…' : name.join('');
+        return `${index + 1}. ${label}`;
+      });
+      return this.sendMessage(channelId, `@${shortName} Reply !pick 1-${maxShow}: ${choices.join(' | ')}`);
+    }
 
     const lines = displayResults.map((r, i) => {
       return `${i + 1}. ${r.artist} - ${r.title}`;
@@ -146,11 +159,11 @@ class CommandHandler {
   }
 
   async handlePick(username, userId, args, channelId) {
+    const key = channelId?.startsWith?.('youtube:') ? userId : username.toLowerCase();
     if (!this.db.areSongRequestsEnabled()) {
-      this.pendingPicks.delete(username.toLowerCase());
+      this.pendingPicks.delete(key);
       return this.sendRequestsClosed(username, channelId);
     }
-    const key = username.toLowerCase();
     const pending = this.pendingPicks.get(key);
 
     if (!pending) {
@@ -183,7 +196,7 @@ class CommandHandler {
 
   async addGiveawayEntryIfBlaze(username, userId, channelId) {
     // Only Blaze users get giveaway entries
-    if (channelId === 'arena' || channelId === 'twitch') return;
+    if (channelId === 'arena' || channelId === 'twitch' || channelId?.startsWith?.('youtube:')) return;
     try {
       const isSub = this.subscriberService ? await this.subscriberService.isSubscriber(username) : false;
       this.db.addGiveawayEntry(username, userId, isSub, true); // extraEntry=true for song request
@@ -239,8 +252,8 @@ class CommandHandler {
     return this.sendMessage(channelId, `Now Playing: ${nowPlaying.artist} - ${nowPlaying.title} (requested by ${nowPlaying.requested_by})`);
   }
 
-  async handleNext(username, channelId) {
-    if (!this.isStreamer(username)) {
+  async handleNext(username, channelId, isOwner = this.isStreamer(username)) {
+    if (!isOwner) {
       return this.sendMessage(channelId, `@${username} Only the streamer can use !next`);
     }
     this.db.clearGuesses();
@@ -251,8 +264,8 @@ class CommandHandler {
     return this.sendMessage(channelId, `Now Playing: ${next.artist} - ${next.title} (requested by ${next.requested_by}) — Use !accuracy to guess!`);
   }
 
-  async handleSkip(username, channelId) {
-    if (!this.isStreamer(username)) {
+  async handleSkip(username, channelId, isOwner = this.isStreamer(username)) {
+    if (!isOwner) {
       return this.sendMessage(channelId, `@${username} Only the streamer can use !skip`);
     }
     this.db.clearGuesses();
@@ -263,8 +276,8 @@ class CommandHandler {
     return this.sendMessage(channelId, `Skipped! Now Playing: ${next.artist} - ${next.title} (requested by ${next.requested_by})`);
   }
 
-  async handleClear(username, channelId) {
-    if (!this.isStreamer(username)) {
+  async handleClear(username, channelId, isOwner = this.isStreamer(username)) {
+    if (!isOwner) {
       return this.sendMessage(channelId, `@${username} Only the streamer can use !clear`);
     }
     this.db.clearQueue();
@@ -287,8 +300,8 @@ class CommandHandler {
     return this.sendMessage(channelId, `@${username} Accuracy guess of ${guess}% recorded!`);
   }
 
-  async handleReveal(username, args, channelId) {
-    if (!this.isStreamer(username)) {
+  async handleReveal(username, args, channelId, isOwner = this.isStreamer(username)) {
+    if (!isOwner) {
       return this.sendMessage(channelId, `@${username} Only the streamer can use !reveal`);
     }
 
@@ -311,8 +324,8 @@ class CommandHandler {
     return this.sendMessage(channelId, `Actual accuracy: ${actual}%! Winner: ${closest.username} guessed ${closest.guess}% (off by ${closest.diff.toFixed(1)}%) — ${guesses.length} total guesses`);
   }
 
-  async handleClearGuesses(username, channelId) {
-    if (!this.isStreamer(username)) {
+  async handleClearGuesses(username, channelId, isOwner = this.isStreamer(username)) {
+    if (!isOwner) {
       return this.sendMessage(channelId, `@${username} Only the streamer can use !clearguesses`);
     }
     this.db.clearGuesses();
