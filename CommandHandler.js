@@ -124,7 +124,8 @@ class CommandHandler {
     }
 
     const isYouTube = channelId?.startsWith?.('youtube:');
-    const key = isYouTube ? userId : username.toLowerCase();
+    const isRazo = channelId === 'razo';
+    const key = isYouTube || isRazo ? userId : username.toLowerCase();
     const maxShow = Math.min(results.length, isYouTube ? 3 : 8);
     const displayResults = results.slice(0, maxShow);
 
@@ -151,6 +152,14 @@ class CommandHandler {
       return this.sendMessage(channelId, `@${shortName} Reply !pick 1-${maxShow}: ${choices.join(' | ')}`);
     }
 
+    if (isRazo) {
+      const choices = displayResults.map((song, index) => {
+        const label = `${song.artist} - ${song.title}`;
+        return `${index + 1}. ${label.length > 44 ? label.slice(0, 43) + '…' : label}`;
+      });
+      return this.sendMessage(channelId, `@${username} Reply !pick 1-${maxShow}: ${choices.join(' | ')}`);
+    }
+
     const lines = displayResults.map((r, i) => {
       return `${i + 1}. ${r.artist} - ${r.title}`;
     });
@@ -159,7 +168,7 @@ class CommandHandler {
   }
 
   async handlePick(username, userId, args, channelId) {
-    const key = channelId?.startsWith?.('youtube:') ? userId : username.toLowerCase();
+    const key = channelId === 'razo' || channelId?.startsWith?.('youtube:') ? userId : username.toLowerCase();
     if (!this.db.areSongRequestsEnabled()) {
       this.pendingPicks.delete(key);
       return this.sendRequestsClosed(username, channelId);
@@ -196,7 +205,7 @@ class CommandHandler {
 
   async addGiveawayEntryIfBlaze(username, userId, channelId) {
     // Only Blaze users get giveaway entries
-    if (channelId === 'arena' || channelId === 'twitch' || channelId?.startsWith?.('youtube:')) return;
+    if (channelId === 'arena' || channelId === 'twitch' || channelId === 'razo' || channelId?.startsWith?.('youtube:')) return;
     try {
       const isSub = this.subscriberService ? await this.subscriberService.isSubscriber(username) : false;
       this.db.addGiveawayEntry(username, userId, isSub, true); // extraEntry=true for song request

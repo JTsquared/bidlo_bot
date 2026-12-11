@@ -4,6 +4,7 @@ const BlazeTokenManager = require('./BlazeTokenManager.js');
 const BlazeChatAPI = require('./BlazeChatAPI.js');
 const BlazeChatPoller = require('./BlazeChatPoller.js');
 const ArenaChat = require('./ArenaChat.js');
+const RazoChat = require('./RazoChat.js');
 const ChatManager = require('./ChatManager.js');
 const SongDatabase = require('./Database.js');
 const RSPlaylist = require('./RSPlaylist.js');
@@ -80,9 +81,11 @@ const sendBlaze = (channelId, message) => blazeChatAPI.sendMessage(channelId, me
 // Subscriber service using streamer's token
 const subscriberService = new SubscriberService(tokenManager, blazeClientId, targetChannelId);
 
+const razoChat = RazoChat.fromEnvironment();
 const youtubeChat = YouTubeChat.fromEnvironment();
 const sendCommandReply = (channelId, message) => {
   if (channelId === 'arena') return arenaChat.sendMessage(message);
+  if (channelId === 'razo') return razoChat.sendMessage(message);
   if (channelId === 'twitch') return twitchChat.sendMessage(message);
   if (typeof channelId === 'string' && channelId.startsWith('youtube:')) return youtubeChat.sendMessage(channelId.slice(8), message);
   return sendBlaze(channelId, message);
@@ -107,6 +110,11 @@ const webServer = new WebServer(db, timedMessages, rs, chatManager, webPort, {
 });
 
 // --- Chat handlers ---
+
+razoChat?.on('chatMessage', (data) => {
+  commandHandler.handle(data.username, data.userId, data.text, 'razo', { isLive: true, isOwner: data.isOwner })
+    .catch((error) => console.warn('[Razo command]', error.message));
+});
 
 youtubeChat?.on('chatMessage', (data) => {
   chatManager.addMessage(data);
@@ -277,6 +285,7 @@ async function main() {
   await checkStreamLive();
   setInterval(checkStreamLive, 60000); // Check every minute
 
+  razoChat?.start();
   youtubeChat?.start();
   webServer.start();
 
@@ -354,6 +363,7 @@ function shutdown() {
   if (arenaChat) arenaChat.disconnect();
   if (twitchChat) twitchChat.disconnect();
   if (twitchEventSub) twitchEventSub.disconnect();
+  razoChat?.stop();
   youtubeChat?.stop();
   webServer.stop();
   db.close();
